@@ -331,3 +331,51 @@ def scan_history(limit: int = Query(default=20, ge=1, le=100)) -> list[dict]:
             (limit,),
         ).fetchall()
 
+
+
+@app.get("/api/v1/inventory/by-type")
+def inventory_by_type(limit: int = Query(default=20, ge=1, le=100)) -> list[dict]:
+    with get_db() as conn:
+        return conn.execute(
+            """
+            SELECT resource_type, COUNT(*) AS resource_count
+            FROM azure_resources
+            GROUP BY resource_type
+            ORDER BY resource_count DESC, resource_type
+            LIMIT %s
+            """,
+            (limit,),
+        ).fetchall()
+
+
+@app.get("/api/v1/inventory/by-location")
+def inventory_by_location(limit: int = Query(default=20, ge=1, le=100)) -> list[dict]:
+    with get_db() as conn:
+        return conn.execute(
+            """
+            SELECT COALESCE(NULLIF(location, ''), 'unknown') AS location,
+                   COUNT(*) AS resource_count
+            FROM azure_resources
+            GROUP BY COALESCE(NULLIF(location, ''), 'unknown')
+            ORDER BY resource_count DESC, location
+            LIMIT %s
+            """,
+            (limit,),
+        ).fetchall()
+
+
+@app.get("/api/v1/inventory/by-subscription")
+def inventory_by_subscription() -> list[dict]:
+    with get_db() as conn:
+        return conn.execute(
+            """
+            SELECT s.subscription_id,
+                   s.name,
+                   COUNT(r.resource_id) AS resource_count
+            FROM subscriptions s
+            LEFT JOIN azure_resources r
+                ON r.subscription_id = s.subscription_id
+            GROUP BY s.subscription_id, s.name
+            ORDER BY resource_count DESC, s.name
+            """
+        ).fetchall()
