@@ -1,3 +1,4 @@
+﻿from app.api.azure import router as azure_router
 from datetime import datetime, timezone
 from typing import Any
 import json
@@ -29,6 +30,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.include_router(azure_router)
 
 
 class SubscriptionIn(BaseModel):
@@ -327,3 +330,4 @@ def scan_history(limit: int = Query(default=20, ge=1, le=100)) -> list[dict]:
             """,
             (limit,),
         ).fetchall()
+
