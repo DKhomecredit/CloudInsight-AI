@@ -1,4 +1,5 @@
-﻿from app.api.azure import router as azure_router
+from app.api.governance_recommendations import router as governance_recommendations_router
+from app.api.azure import router as azure_router
 from datetime import datetime, timezone
 from typing import Any
 import json
@@ -32,6 +33,7 @@ app.add_middleware(
 )
 
 app.include_router(azure_router)
+app.include_router(governance_recommendations_router)
 
 
 class SubscriptionIn(BaseModel):
@@ -379,3 +381,139 @@ def inventory_by_subscription() -> list[dict]:
             ORDER BY resource_count DESC, s.name
             """
         ).fetchall()
+
+
+@app.get("/api/v1/governance/tagging-summary")
+def tagging_summary(
+    required_tags: str = Query(default="owner,environment,projectname"),
+) -> dict:
+    required = [tag.strip().lower() for tag in required_tags.split(",") if tag.strip()]
+
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT resource_id, name, resource_type, subscription_id,
+                   resource_group, location, tags
+            FROM azure_resources
+            ORDER BY name
+            """
+        ).fetchall()
+
+    findings: list[dict] = []
+    compliant = 0
+
+    for row in rows:
+        tags = row.get("tags") or {}
+        normalized = {str(key).lower(): value for key, value in tags.items()}
+        missing = [tag for tag in required if tag not in normalized or normalized[tag] in (None, "")]
+
+        if not missing:
+            compliant += 1
+
+        findings.append(
+            {
+                "resource_id": row["resource_id"],
+                "name": row["name"],
+                "resource_type": row["resource_type"],
+                "subscription_id": row["subscription_id"],
+                "resource_group": row["resource_group"],
+                "location": row["location"],
+                "missing_tags": missing,
+                "tag_count": len(tags),
+                "compliant": len(missing) == 0,
+            }
+        )
+
+    total = len(rows)
+    compliance_percentage = round((compliant / total) * 100, 2) if total else 0.0
+
+    return {
+        "required_tags": required,
+        "total_resources": total,
+        "compliant_resources": compliant,
+        "non_compliant_resources": total - compliant,
+        "compliance_percentage": compliance_percentage,
+        "findings": findings,
+    }
+
+
+@app.get("/api/v1/resource-groups")
+def resource_groups(
+    subscription_id: str | None = None,
+    location: str | None = None,
+) -> list[dict]:
+    clauses: list[str] = []
+    values: list[Any] = []
+
+    if subscription_id:
+        clauses.append("rg.subscription_id = %s")
+        values.append(subscription_id)
+
+    if location:
+        clauses.append("rg.location = %s")
+        values.append(location)
+
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+    query = f"""
+        SELECT
+            rg.resource_group_id,
+            rg.subscription_id,
+            s.name AS subscription_name,
+            rg.name,
+            rg.location,
+            rg.tags,
+            rg.last_seen_at,
+            COUNT(r.resource_id) AS resource_count
+        FROM resource_groups rg
+        LEFT JOIN subscriptions s
+            ON s.subscription_id = rg.subscription_id
+        LEFT JOIN azure_resources r
+            ON r.subscription_id = rg.subscription_id
+           AND r.resource_group = rg.name
+        {where}
+        GROUP BY
+            rg.resource_group_id,
+            rg.subscription_id,
+            s.name,
+            rg.name,
+            rg.location,
+            rg.tags,
+            rg.last_seen_at
+        ORDER BY rg.name
+    """
+
+    with get_db() as conn:
+        return conn.execute(query, tuple(values)).fetchall()
+
+
+@app.get("/api/v1/subscriptions/summary")
+def subscription_summary() -> list[dict]:
+    with get_db() as conn:
+        return conn.execute(
+            """
+            SELECT
+                s.subscription_id,
+                s.name,
+                s.state,
+                s.tenant_id,
+                s.last_seen_at,
+                COUNT(DISTINCT rg.resource_group_id) AS resource_group_count,
+                COUNT(DISTINCT r.resource_id) AS resource_count,
+                COUNT(DISTINCT r.resource_type) AS resource_type_count
+            FROM subscriptions s
+            LEFT JOIN resource_groups rg
+                ON rg.subscription_id = s.subscription_id
+            LEFT JOIN azure_resources r
+                ON r.subscription_id = s.subscription_id
+            GROUP BY
+                s.subscription_id,
+                s.name,
+                s.state,
+                s.tenant_id,
+                s.last_seen_at
+            ORDER BY s.name
+            """
+        ).fetchall()
+
+
